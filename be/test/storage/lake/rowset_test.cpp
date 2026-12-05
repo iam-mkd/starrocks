@@ -3256,6 +3256,39 @@ TEST_F(LakeRowsetTest, test_segments_keep_metadata_order_after_refused_submit) {
     }
 }
 
+// load_segments() returns the segments in metadata order whichever submits the parallel load refuses: the vertical
+// compaction column groups replay source reader indexes, so every pass must see the same segment order.
+TEST_F(LakeRowsetTest, test_load_segments_keep_metadata_order_after_refused_submit) {
+    create_rowsets_for_testing();
+    ConfigResetGuard<bool> guard(&config::enable_load_segment_parallel, true);
+    const auto& rs_meta = _tablet_metadata->rowsets(0);
+    for (int refused = 1; refused <= rs_meta.segment_metas_size(); refused++) {
+        _tablet_mgr->metacache()->prune();
+        SyncPoint::GetInstance()->EnableProcessing();
+        DeferOp defer([] {
+            SyncPoint::GetInstance()->ClearAllCallBacks();
+            SyncPoint::GetInstance()->DisableProcessing();
+        });
+        int submits = 0;
+        SyncPoint::GetInstance()->SetCallBack("Rowset::load_segments::submit", [&](void* arg) {
+            if (++submits == refused) {
+                *static_cast<Status*>(arg) = Status::ServiceUnavailable("injected submit refusal");
+            }
+        });
+
+        auto rowset = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0);
+        std::vector<lake::Rowset::LoadedSegment> loaded;
+        ASSERT_OK(rowset->load_segments(&loaded, /*fill_cache=*/false));
+        ASSERT_EQ(rs_meta.segment_metas_size(), loaded.size());
+        for (int i = 0; i < rs_meta.segment_metas_size(); i++) {
+            EXPECT_EQ(i, loaded[i].segment_meta_pos) << "refused submit " << refused;
+            ASSERT_NE(nullptr, loaded[i].segment);
+            EXPECT_EQ(_tablet_mgr->segment_location(_tablet_metadata->id(), rs_meta.segment_metas(i).filename()),
+                      loaded[i].segment->file_name());
+        }
+    }
+}
+
 // A query that is not cancelled reads exactly what it read before.
 TEST_F(LakeRowsetTest, test_read_with_runtime_state_not_cancelled) {
     create_rowsets_for_testing();

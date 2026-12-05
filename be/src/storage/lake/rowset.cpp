@@ -1657,6 +1657,18 @@ Status Rowset::load_segments(std::vector<LoadedSegment>* segments, SegmentReadOp
         }
     }
 
+    // A submit that was refused falls back to a serial load that is appended at once, ahead of the segments still in
+    // |segment_futures|. Without index mapping that would make the order of |segments| depend on which submits were
+    // refused, so two passes over the same rowset (for instance the column groups of a vertical compaction, which
+    // replay source reader indexes) could see the same segment at different positions. Entries appended by this
+    // call have increasing metadata positions when loaded in order, so restore that order.
+    if (_parallel_load && !use_index_mapping && !segment_futures.empty()) {
+        std::stable_sort(segments->begin() + base_idx, segments->end(),
+                         [](const LoadedSegment& lhs, const LoadedSegment& rhs) {
+                             return lhs.segment_meta_pos < rhs.segment_meta_pos;
+                         });
+    }
+
     // if this is for partial compaction, erase segments that are alreagy compacted and segments
     // that are not compacted but exceeds compaction limit
     if (partial_segments_compaction()) {
